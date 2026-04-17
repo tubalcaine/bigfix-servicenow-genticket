@@ -1,36 +1,60 @@
 """
-genticket.py - A proof-of-concept to generate ServiceNow tickets when BigFix actions fail
-
+genticket.py - Generate ServiceNow tickets when BigFix actions fail
 """
 import argparse
 import json
-import socket
+import logging
+import sys
 import time
-import requests
-import jsonpickle
 
-# This is here ONLY to suppress self-signed certoficate warnings
+import besapi
+import requests
 import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-# End of warning supression
 
-# Comment to change
-
-parser = argparse.ArgumentParser()
-parser.add_argument(
-    "-s",
-    "--bfserver",
-    help="address:port of BigFix server",
-    nargs="?",
+parser = argparse.ArgumentParser(
+    description="Generate ServiceNow incidents for BigFix action failures."
 )
+parser.add_argument("-s", "--bfserver", help="address:port of BigFix server", nargs="?")
 parser.add_argument("-u", "--bfuser", help="BigFix REST API Username", nargs="?")
-parser.add_argument("-p", "--bfpass", help="BigFix REST API Password")
-parser.add_argument("-S", "--snurl", help="ServiceNow API Base URL")
-parser.add_argument("-U", "--snuser", help="ServiceNow API Username")
-parser.add_argument("-P", "--snpass", help="ServiceNow API Password")
-parser.add_argument("days", type=int, help="Number of days to look back")
+parser.add_argument("-p", "--bfpass", help="BigFix REST API Password", nargs="?")
+parser.add_argument("-S", "--snurl", help="ServiceNow API Base URL", nargs="?")
+parser.add_argument("-U", "--snuser", help="ServiceNow API Username", nargs="?")
+parser.add_argument("-P", "--snpass", help="ServiceNow API Password", nargs="?")
+parser.add_argument(
+    "-l", "--log-level",
+    choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+    default="INFO",
+    help="Logging verbosity level (default: INFO). DEBUG emits full API payloads.",
+)
+parser.add_argument("days", type=int, help="Number of days to look back for failures")
 args = parser.parse_args()
+
+missing = [
+    name
+    for name, val in [
+        ("--bfserver", args.bfserver),
+        ("--bfuser", args.bfuser),
+        ("--bfpass", args.bfpass),
+        ("--snurl", args.snurl),
+        ("--snuser", args.snuser),
+        ("--snpass", args.snpass),
+    ]
+    if val is None
+]
+if missing:
+    parser.error(f"Missing required arguments: {', '.join(missing)}")
+
+logging.basicConfig(
+    level=getattr(logging, args.log_level),
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("genticket.log"),
+    ],
+)
+logger = logging.getLogger(__name__)
 
 bf_server = args.bfserver
 bf_username = args.bfuser
@@ -40,191 +64,144 @@ sn_url = args.snurl
 sn_username = args.snuser
 sn_password = args.snpass
 
-# This machine's fqdn
-fqdn = socket.getfqdn()
-
-
-# DEBUG log http result from servicenow API call
-with open("servicenow-results.log", "w", encoding="utf-8") as snr:
-    snr.write("genticket run at " + time.asctime(time.gmtime()))
-
-## The POST template -- I hate to include it all here, but it is the simplest
-## way to do it:
-
-
-SERVICENOW_POST_TEMPLATE = """{
-	"description":"",
-	"short_description":"",
-	"urgency":"2",
-	"cmdb_ci":""
-}
-"""
-
-## Populate python dict from json template
-post = json.loads(SERVICENOW_POST_TEMPLATE)
-
-## Initialize the json "memory" of tickets
-ticketHash = {}
-
-# Try to read the existing ticket hash, if present
-try:
-    with open("genticketData.json", "r", encoding="utf-8") as ticketFile:
-        ticketHash = json.load(ticketFile)
-except Exception as err:
-    # An IOError or JSONDecodeError probably indicates the file does not yet exist
-    pass
-
-## This is the session relevance query that pulls top level actions and actions results from
-## the BigFix REST API. This query can be modified to change the set of actions that are
-## ticket candidates. For example, the clause 'name of it as lowercase does not contain "(test)"'
-## was added to allow operators to exclude actions from tickets by merely putting that word
-## in the name of the action.
 BIGFIX_SESSION_RELEVANCE_QUERY = f"""\
-	(id of it, name of it, multiple flag of it, \
+(id of it, name of it, multiple flag of it, \
 ((id of it, name of it) of action of it, status of it, start time of it, \
 end time of it, (id of it, name of it) of computer of it) \
 of results whose ((status of it as string as lowercase) \
 is contained by set of ("failed"; "locked"; "user cancelled"; \
 "download failed"; "expired before execution"; "error"; "transcoding error"; \
 "hash mismatch"; "disk free limited"; "disk limited"; "invalid signature") \
-and (end time of it > (now - {str(args.days)}*day))) of \
+and (end time of it > (now - {args.days}*day))) of \
 (it; member actions of it)) of bes actions whose (name of it as lowercase \
 does not contain "(test)" and not exists parent group of it and \
-time issued of it > now - {str(args.days)}*day)""".strip()
+time issued of it > now - {args.days}*day)""".strip()
 
-session = requests.Session()
-session.auth = (bf_username, bf_password)
-response = session.get(f"https://{bf_server}/api/login", verify=False)
+ticketHash = {}
+try:
+    with open("genticketData.json", "r", encoding="utf-8") as ticketFile:
+        ticketHash = json.load(ticketFile)
+    logger.info("Loaded %d existing ticket records from genticketData.json", len(ticketHash))
+except FileNotFoundError:
+    logger.info("No existing genticketData.json found; starting fresh")
+except json.JSONDecodeError as err:
+    logger.error("genticketData.json is malformed and will be ignored: %s", err)
 
-qheader = {"Content-Type": "application/x-www-form-urlencoded"}
+logger.debug("BigFix Session Relevance query:\n%s", BIGFIX_SESSION_RELEVANCE_QUERY)
 
-qquery = {"relevance": BIGFIX_SESSION_RELEVANCE_QUERY, "output": "json"}
+try:
+    bfsession = besapi.besapi.BESConnection(bf_username, bf_password, f"https://{bf_server}")
+except Exception:
+    logger.critical("Failed to connect to BigFix server %s", bf_server, exc_info=True)
+    sys.exit(1)
 
-req = requests.Request(
-    "POST", f"https://{bf_server}/api/query", headers=qheader, data=qquery
-)
+try:
+    bf_result = bfsession.post(
+        "query",
+        data={"relevance": BIGFIX_SESSION_RELEVANCE_QUERY, "output": "json"},
+    )
+except Exception:
+    logger.critical("BigFix relevance query failed", exc_info=True)
+    sys.exit(1)
 
-prepped = session.prepare_request(req)
+if bf_result.request.status_code not in range(200, 300):
+    logger.critical("BigFix query returned HTTP %s", bf_result.request.status_code)
+    sys.exit(1)
 
-result = session.send(prepped, verify=False)
+try:
+    actions = json.loads(bf_result.text)
+except json.JSONDecodeError:
+    logger.critical("BigFix response was not valid JSON: %s", bf_result.text)
+    sys.exit(1)
 
-# DEBUG log http result from servicenow API call
-with open("servicenow-results.log", "a", encoding="utf-8") as snr:
-    snr.write("---------------------------------\n")
-    snr.write("BigFix query and results:\n")
-    snr.write(f"Query:\n{BIGFIX_SESSION_RELEVANCE_QUERY}\n")
-    snr.write(json.dumps(jsonpickle.encode(req), indent=3))
-    snr.write(json.dumps(jsonpickle.encode(result), indent=3))
-    snr.write("---------------------------------\n")
+logger.debug("BigFix query result:\n%s", json.dumps(actions, indent=2))
+logger.info("BigFix returned %d action failure row(s)", len(actions.get("result", [])))
 
+sn_session = requests.Session()
+sn_session.auth = (sn_username, sn_password)
 
-if result.status_code >= 200 and result.status_code <= 299:
-    actions = json.loads(result.text)
+for row in actions.get("result", []):
+    action_top = row[0]
+    action_name = row[1]
 
-    print("-----------------------------------\n")
-    print(json.dumps(actions, indent=2))
-    print("-----------------------------------\n")
+    sub_id = row[3][0][0]
+    sub_name = row[3][0][1]
+    sub_failure = row[3][1]
+    sub_fail_start = row[3][2]
+    sub_fail_end = row[3][3]
+    sub_comp_id = row[3][4][0]
+    sub_comp_name = row[3][4][1]
 
-    for row in actions["result"]:
-        # Each iteration here is an array which represents a "top level"
-        # action. The elements of the array are:
-        #
-        # [0]	Action ID
-        # [1]	Action Name
-        # [2]	isMultipleActionGroup (when true there will be many subactions)
-        # [3]	subactionArray - The first one will always be the same as the "top"
-        # 			[0][0] Subaction ID
-        # 			[0][1] Subaction Name
-        # 			[1] Failure Status
-        # 			[2] Start time of result
-        # 			[3] End time of result
-        # 			[4][0] BigFix Computer ID
-        # 			[4][1] BigFix Computer Name
-        print("\n-----------------------------------\n")
-        print(json.dumps(row, indent=2))
+    TICKET_KEY = f"{action_top}-{sub_comp_id}"
 
-        action_top = row[0]
-        action_name = row[1]
+    if TICKET_KEY in ticketHash:
+        logger.info(
+            "Skipping %s on %s — ticket already created at %s",
+            action_name, sub_comp_name, time.ctime(ticketHash[TICKET_KEY]),
+        )
+        continue
 
-        sub_id = row[3][0][0]
-        sub_name = row[3][0][1]
-        sub_failure = row[3][1]
-        sub_fail_start = row[3][2]
-        sub_fail_end = row[3][3]
-        sub_comp_id = row[3][4][0]
-        sub_comp_name = row[3][4][1]
+    logger.info(
+        "Processing failure: action %s (%s) on %s (%s), status: %s",
+        action_name, action_top, sub_comp_name, sub_comp_id, sub_failure,
+    )
 
-        # The key is the "top-id"-"sub-id"-"comp-id"
-        TICKET_KEY = f"{str(action_top)}-{str(sub_comp_id)}"
+    post = {
+        "description": (
+            f"BigFix action failed for endpoint {sub_comp_name}. "
+            f"The BigFix action {action_name} id {action_top} failed for computer "
+            f"{sub_comp_name} id {sub_comp_id} with status {sub_failure}. "
+            f"Sub action {sub_name} id {sub_id} was the first failed item."
+        ),
+        "short_description": f"Action ({action_top}){action_name} failed for {sub_comp_name}",
+        "urgency": "2",
+        "cmdb_ci": sub_comp_name,
+    }
 
-        # If key is not in ticketHash
-        if TICKET_KEY not in ticketHash:
-            # Populate the POST with values
-            post[
-                "description"
-            ] = f"""BigFix action failed for endpoint \
-{sub_comp_name}. The BigFix action {action_name} id {str(action_top)} \
-failed for computer {sub_comp_name} id {str(sub_comp_id)} with status \
-{sub_failure}. Sub action {sub_name} id {str(sub_id)} was the first \
-failed item.""".strip()
+    logger.debug("ServiceNow POST payload:\n%s", json.dumps(post, indent=2))
 
-            post[
-                "short_description"
-            ] = f"Action ({str(action_top)}){action_name} failed for {sub_comp_name}"
+    try:
+        snresult = sn_session.post(
+            f"{sn_url}/api/now/table/incident",
+            json=post,
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            verify=False,
+        )
+        logger.debug(
+            "ServiceNow response: HTTP %s\n%s", snresult.status_code, snresult.text
+        )
 
-            post["cmdb_ci"] = sub_comp_name
-
-            # Generate the ticket
-            session.auth = (sn_username, sn_password)
-            snreq = requests.Request(
-                "POST",
-                f"{sn_url}/api/now/table/incident",
-                json=post,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                },
+        if snresult.status_code in range(200, 300):
+            logger.info(
+                "Ticket created for action %s on %s", action_name, sub_comp_name
             )
-
-            snprepped = session.prepare_request(snreq)
-
-            try:
-                snresult = session.send(snprepped, verify=False)
-
-                # DEBUG log http result from servicenow API call
-                with open("servicenow-results.log", "a", encoding="utf-8") as snr:
-                    snr.write("\nGENTICKET thinks it submitted a ticket successfully\n")
-                    snr.write(str(snresult))
-                    snr.write(str(snresult.status_code))
-                    snr.write(snresult.text)
-                    snr.write(snresult.url)
-                    snr.write(str(snresult.headers))
-
-            except Exception as err:
-                # DEBUG log http result from servicenow API call
-                with open("servicenow-results.log", "a", encoding="utf-8") as snr:
-                    snr.write("\nGENTICKET thinks THE SUBMISSION FAILED\n")
-                    snr.write(str(err.with_traceback))
-
-            # 					if snresult.status_code == 200:
-            # 						ticketHash[ticketKey] = snresult.status_code
-            # For unit test
             ticketHash[TICKET_KEY] = time.time()
 
-            # Try to write the ticketHash
-            with open("genticketData.json", "w", encoding="utf-8") as ticketFile:
-                json.dump(ticketHash, ticketFile, indent=2)
+            try:
+                with open("genticketData.json", "w", encoding="utf-8") as ticketFile:
+                    json.dump(ticketHash, ticketFile, indent=2)
+            except OSError:
+                logger.error("Failed to write genticketData.json", exc_info=True)
 
-            # Log the SN REST transaction
-            with open(
-                f"SNAPI-{str(action_top)}-{str(sub_comp_id)}.json",
-                "a",
-                encoding="utf-8",
-            ) as restFile:
-                json.dump(post, restFile, indent=4)
-else:
-    print(f"Query [{BIGFIX_SESSION_RELEVANCE_QUERY}] failed.")
-    print(result)
+            try:
+                with open(
+                    f"SNAPI-{action_top}-{sub_comp_id}.json", "a", encoding="utf-8"
+                ) as restFile:
+                    json.dump(post, restFile, indent=4)
+            except OSError:
+                logger.error(
+                    "Failed to write SNAPI-%s-%s.json", action_top, sub_comp_id, exc_info=True
+                )
+        else:
+            logger.error(
+                "ServiceNow returned HTTP %s for action %s / computer %s: %s",
+                snresult.status_code, action_top, sub_comp_id, snresult.text,
+            )
 
-with open("servicenow-results.log", "a", encoding="utf-8") as snr:
-    snr.write("Normal termination\n")
+    except requests.RequestException:
+        logger.error(
+            "ServiceNow POST failed for action %s / computer %s",
+            action_top, sub_comp_id, exc_info=True,
+        )
+
+logger.info("Run complete")

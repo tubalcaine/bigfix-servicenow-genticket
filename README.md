@@ -8,20 +8,20 @@ A proof-of-concept Python script that bridges BigFix (endpoint management) and S
 ## Overall Flow
 
 ```
-1. Parse CLI args
-2. Open/truncate servicenow-results.log
+1. Parse CLI args; validate all required flags are present
+2. Configure logging (console + genticket.log)
 3. Load genticketData.json into ticketHash dict (deduplication memory)
 4. Build Session Relevance query string with the --days value interpolated
-5. Authenticate to BigFix and POST the query
+5. Connect to BigFix via besapi and POST the query
 6. For each failure row returned:
       a. Derive composite key  →  "{action_id}-{computer_id}"
       b. Skip if key already in ticketHash
       c. Build ServiceNow POST payload
       d. POST payload to ServiceNow incident table
-      e. Record key + timestamp in ticketHash
+      e. On 2xx response: record key + timestamp in ticketHash
       f. Write ticketHash back to genticketData.json
       g. Write per-ticket JSON file  SNAPI-{action_id}-{computer_id}.json
-7. Log "Normal termination" to servicenow-results.log
+7. Log "Run complete"
 ```
 
 ---
@@ -29,13 +29,16 @@ A proof-of-concept Python script that bridges BigFix (endpoint management) and S
 ## BigFix REST API Usage
 
 ### Authentication
-- Uses `requests.Session` with HTTP Basic Auth (`bf_username`, `bf_password`)
-- First call: `GET https://{bf_server}/api/login`  
-  This establishes a session cookie that carries auth for subsequent calls.
+Uses the [`besapi`](https://github.com/jgstew/besapi) library:
+
+```python
+bfsession = besapi.besapi.BESConnection(username, password, "https://host:port")
+```
+
+`besapi` handles session authentication automatically.
 
 ### Query
 - Endpoint: `POST https://{bf_server}/api/query`
-- Content-Type: `application/x-www-form-urlencoded`
 - Body parameters:
   - `relevance` — the Session Relevance query (see below)
   - `output=json`
@@ -62,7 +65,7 @@ row[3][4][0] → computer ID
 row[3][4][1] → computer name
 ```
 
-SSL verification is disabled (`verify=False`) for both BigFix calls to accommodate self-signed enterprise certs.
+SSL verification is disabled (`verify=False`) to accommodate self-signed enterprise certs.
 
 ---
 
@@ -74,7 +77,7 @@ SSL verification is disabled (`verify=False`) for both BigFix calls to accommoda
 This is the low-level ServiceNow Table API — it writes directly to the incident table, bypassing any configured business rules, field validations, or workflow triggers that a higher-level ServiceNow API would invoke.
 
 ### Authentication
-Switches the `requests.Session` auth to ServiceNow credentials (`sn_username`, `sn_password`) — same session object reused from BigFix calls.
+HTTP Basic Auth via a `requests.Session` (`sn_username`, `sn_password`).
 
 ### Payload (JSON)
 ```json
@@ -88,17 +91,15 @@ Switches the `requests.Session` auth to ServiceNow credentials (`sn_username`, `
 
 Headers: `Accept: application/json`, `Content-Type: application/json`.
 
-SSL verification is also disabled for ServiceNow.
-
 ### Error handling
-The POST is wrapped in a try/except. On success or failure the result is logged to `servicenow-results.log`. Notably, the ticket key is recorded in `ticketHash` regardless of the HTTP status code — a commented-out block in the code shows the original intent was to gate on status 200, but currently a ServiceNow API error will silently suppress future retry attempts for that failure.
+The POST is wrapped in a try/except. A ticket key is recorded in `ticketHash` only on a 2xx response — non-2xx responses are logged as errors and the failure remains eligible for retry on the next run.
 
 ---
 
 ## Deduplication / State Persistence
 
 - **File**: `genticketData.json` — a flat JSON dict: `{ "action_id-computer_id": unix_timestamp, ... }`
-- Read at startup; written after every new ticket.
+- Read at startup; written after every successfully created ticket.
 - Composite key `"{action_top}-{sub_comp_id}"` uniquely identifies one action's failure on one computer.
 - If the key already exists in the dict, the failure is skipped (no duplicate ticket).
 
@@ -108,8 +109,8 @@ The POST is wrapped in a try/except. On success or failure the result is logged 
 
 | File | Content |
 |------|---------|
-| `servicenow-results.log` | Truncated and rewritten each run; contains run timestamp, full BigFix query + raw response, ServiceNow POST results |
-| `genticketData.json` | Running deduplication store; updated after each new ticket |
+| `genticket.log` | Appended each run; log level controlled by `--log-level` |
+| `genticketData.json` | Running deduplication store; updated after each successfully created ticket |
 | `SNAPI-{action_id}-{comp_id}.json` | The exact JSON payload sent to ServiceNow for each new ticket (appended, not overwritten) |
 
 ---
@@ -126,8 +127,11 @@ python src/genticket.py \
   -S <https://instance.service-now.com> \
   -U <sn_user> \
   -P <sn_pass> \
+  [-l {DEBUG,INFO,WARNING,ERROR,CRITICAL}] \
   <days>
 ```
+
+`--log-level` defaults to `INFO`. Use `DEBUG` to emit full API request and response payloads to the log.
 
 ---
 
@@ -137,4 +141,3 @@ python src/genticket.py \
 - **Credentials passed as plain CLI arguments** — no secure storage. Local password policies make a single universal solution problematic.
 - **Direct ServiceNow Table API** — bypasses edits, validations, and business rules. Your ServiceNow team will likely have a higher-level API for submitting incidents that you should use instead.
 - **No unit tests.**
-- For production use, replace the `requests`-based BigFix integration with the [`besapi`](https://github.com/jgstew/besapi) module, which is actively maintained and pip-installable.
